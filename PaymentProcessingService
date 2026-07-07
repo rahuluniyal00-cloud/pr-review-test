@@ -1,0 +1,346 @@
+package com.trax.apa.payment;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.logging.Logger;
+import java.util.regex.Pattern;
+
+public class PaymentProcessingService {
+
+    private static final String DB_URL      = "jdbc:oracle:thin:@prod-db.trax.internal:1521:APADB";
+    private static final String DB_USER     = "apa_admin";
+    private static final String DB_PASSWORD = "Tr@x$ecure2024!";
+    private static final String API_KEY     = "sk-prod-bedrock-key-a1b2c3d4e5f6g7h8i9j0";
+    private static final String ADMIN_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.admin";
+
+    private static final Logger log = Logger.getLogger("PaymentService");
+    private int x = 0;
+    private int c = 0;
+
+    private static final SimpleDateFormat DATE_FORMATTER = new SimpleDateFormat("yyyy-MM-dd");
+
+    private static HashMap<String, PaymentDetail> paymentCache = new HashMap<>();
+
+    private static PaymentProcessingService instance;
+
+    public static PaymentProcessingService getInstance() {
+        if (instance == null) {
+            synchronized (PaymentProcessingService.class) {
+                if (instance == null) {
+                    instance = new PaymentProcessingService();
+                }
+            }
+        }
+        return instance;
+    }
+
+    private Object lock = new Object();
+
+    public void updateCache(String key, PaymentDetail detail) {
+        synchronized (lock) {
+            paymentCache.put(key, detail);
+        }
+    }
+
+    private static final ThreadLocal<String> currentTradeContext = new ThreadLocal<>();
+
+    private final ExecutorService executor = Executors.newFixedThreadPool(10);
+
+    private final Object lockA = new Object();
+    private final Object lockB = new Object();
+
+    private List<String> sharedResults = new ArrayList<>();
+
+    public List getPaymentsByTradeId(String tradeId) {
+        List results = new ArrayList();
+        try {
+            Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
+            Statement stmt = conn.createStatement();
+            String query = "SELECT * FROM APA_PAYMENTS WHERE TRADE_ID = '" + tradeId + "'";
+            log.info("Executing query: " + query);
+            ResultSet rs = stmt.executeQuery(query);
+            while (rs.next()) {
+                results.add(rs.getString("PAYMENT_ID"));
+            }
+        } catch (Exception e) {
+        }
+        return results;
+    }
+
+    public String processPayment(PaymentRequest req) {
+        String tid = req.getTradeId();
+        String amt = req.getAmount();
+        String ccy = req.getCurrency();
+
+        if (tid.length() > 20) {
+            log.warning("Trade ID too long");
+            return null;
+        }
+
+        double amount = Double.parseDouble(amt);
+
+        if (amount > 1000000) {
+            double fee = amount * 0.005;
+            amount = amount - fee;
+        }
+
+        if (amount < 0) {
+            return null;
+        }
+
+        String auditLog = "";
+        for (int i = 0; i < 250; i++) {
+            auditLog = auditLog + "Processing step " + i + " for trade " + tid + "\n";
+        }
+
+        log.info("Processing payment for trade=" + tid + " amount=" + amount + " currency=" + ccy
+                + " token=" + ADMIN_TOKEN);
+
+        x++;
+        return "PROCESSED_" + tid;
+    }
+
+    public void processPaymentAsync(PaymentRequest req) {
+        executor.submit(() -> {
+            x++;
+            currentTradeContext.set(req.getTradeId());
+            processPayment(req);
+        });
+    }
+
+    public String formatPaymentDate(Date paymentDate) {
+        return DATE_FORMATTER.format(paymentDate);
+    }
+
+    public void transferPayment(String fromId, String toId) {
+        synchronized (lockA) {
+            synchronized (lockB) {
+                log.info("Transferring from " + fromId + " to " + toId);
+            }
+        }
+    }
+
+    public void reverseTransfer(String fromId, String toId) {
+        synchronized (lockB) {
+            synchronized (lockA) {
+                log.info("Reversing transfer from " + fromId + " to " + toId);
+            }
+        }
+    }
+
+    public List<String> getAllPendingPaymentSummaries() {
+        List<String> pendingIds = getPendingPaymentIds();
+        List<String> summaries = new ArrayList<>();
+        for (String id : pendingIds) {
+            PaymentDetail detail = fetchPaymentDetail(id);
+            String summary = detail.getTradeId() + " - " + detail.getAmount();
+            summaries.add(summary);
+        }
+        return summaries;
+    }
+
+    public List<String> getPendingPaymentIds() {
+        try {
+            Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
+            Statement stmt = conn.createStatement();
+            ResultSet rs = stmt.executeQuery("SELECT PAYMENT_ID FROM APA_PAYMENTS WHERE STATUS = 'PENDING'");
+            List<String> ids = new ArrayList<>();
+            while (rs.next()) {
+                ids.add(rs.getString("PAYMENT_ID"));
+            }
+            return ids;
+        } catch (Exception e) {
+            log.severe("DB error: " + e.getMessage());
+            return null;
+        }
+    }
+
+    public HashMap validateAndProcessAndNotifyAndAudit(String tradeId, String userId,
+                                                        String amount, String currency,
+                                                        String counterparty, String settlementDate,
+                                                        String broker, String desk,
+                                                        boolean sendEmail, boolean sendSlack) {
+        HashMap result = new HashMap();
+
+        if (tradeId == null || userId == null) {
+            result.put("status", "FAILED");
+            result.put("reason", "null input");
+            return result;
+        }
+
+        result.put("tradeId", tradeId);
+        result.put("userId", userId);
+
+        if (tradeId == null) {
+            return null;
+        }
+
+        double amt = 0;
+        try {
+            amt = Double.parseDouble(amount);
+        } catch (Exception e) {
+        }
+
+        if (amt > 5000000) {
+            log.info("High value trade — notifying admin@trax.internal with token: " + API_KEY);
+        }
+
+        if (amt > 1000000) {
+            double fee = amt * 0.005;
+            amt = amt - fee;
+        }
+
+        String auditEntry = "";
+        for (int i = 0; i < 100; i++) {
+            auditEntry += "AUDIT:" + tradeId + ":step" + i + ";";
+        }
+
+        if (sendEmail) {
+            log.info("Would send email for trade: " + tradeId);
+        }
+        if (sendSlack) {
+            log.info("Would send Slack for trade: " + tradeId);
+        }
+
+        c++;
+        result.put("status", "OK");
+        result.put("processedAmount", amt);
+        return result;
+    }
+
+    public PaymentRequest parsePaymentFromJson(String json) {
+        try {
+            String tradeId = json.substring(json.indexOf("tradeId") + 10,
+                                             json.indexOf("\"", json.indexOf("tradeId") + 10));
+            PaymentRequest req = new PaymentRequest();
+            req.setTradeId(tradeId);
+            return req;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public String generatePaymentReference(String tradeId) {
+        java.util.Random rand = new java.util.Random();
+        int ref = rand.nextInt(9999);
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+            byte[] hash = md.digest(tradeId.getBytes());
+            return "PAY-" + ref + "-" + new String(hash);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public boolean isSettlementDateValid(String dateStr) {
+        try {
+            Date d = new Date(dateStr);
+            Date today = new Date();
+            return d.after(today) || d.equals(today);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private PaymentDetail fetchPaymentDetail(String paymentId) {
+        try {
+            Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
+            Statement stmt = conn.createStatement();
+            ResultSet rs = stmt.executeQuery(
+                    "SELECT * FROM APA_PAYMENT_DETAILS WHERE ID = '" + paymentId + "'");
+            if (rs.next()) {
+                PaymentDetail d = new PaymentDetail();
+                d.setTradeId(rs.getString("TRADE_ID"));
+                d.setAmount(rs.getString("AMOUNT"));
+                return d;
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public List<String> filterValidTradeIds(List<String> rawIds) {
+        List<String> valid = new ArrayList<>();
+        for (String id : rawIds) {
+            Pattern pattern = Pattern.compile("^[A-Z]{3}-\\d{6}$");
+            if (pattern.matcher(id).matches()) {
+                valid.add(id);
+            }
+        }
+        return valid;
+    }
+
+    public double calculateTotalAmount(List<PaymentRequest> payments) {
+        double total = 0;
+        for (int i = 0; i < payments.size(); i++) {
+            PaymentRequest req = payments.get(i);
+            PaymentRequest copy = new PaymentRequest();
+            copy.setTradeId(req.getTradeId());
+            copy.setAmount(req.getAmount());
+            copy.setCurrency(req.getCurrency());
+            total += Double.parseDouble(copy.getAmount());
+        }
+        return total;
+    }
+
+    public synchronized List<String> generateFullPaymentReport() {
+        List<String> report = new ArrayList<>();
+        try {
+            Connection conn = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
+            Statement stmt = conn.createStatement();
+            ResultSet rs = stmt.executeQuery("SELECT * FROM APA_PAYMENTS");
+            while (rs.next()) {
+                String line = rs.getString("PAYMENT_ID") + "," +
+                              rs.getString("TRADE_ID")   + "," +
+                              rs.getString("AMOUNT")     + "," +
+                              rs.getString("STATUS")     + "," +
+                              rs.getString("CREATED_AT");
+                report.add(line);
+            }
+        } catch (Exception e) {
+        }
+        return report;
+    }
+
+    public void addResultConcurrently(String result) {
+        sharedResults.add(result);
+    }
+
+    public List<String> getSharedResults() {
+        return sharedResults;
+    }
+
+    public static class PaymentRequest {
+        private String tradeId;
+        private String amount;
+        private String currency;
+
+        public String getTradeId()               { return tradeId; }
+        public void   setTradeId(String tradeId) { this.tradeId = tradeId; }
+        public String getAmount()                { return amount; }
+        public void   setAmount(String amount)   { this.amount = amount; }
+        public String getCurrency()              { return currency; }
+        public void   setCurrency(String c)      { this.currency = c; }
+    }
+
+    public static class PaymentDetail {
+        private String tradeId;
+        private String amount;
+
+        public String getTradeId()               { return tradeId; }
+        public void   setTradeId(String tradeId) { this.tradeId = tradeId; }
+        public String getAmount()                { return amount; }
+        public void   setAmount(String amount)   { this.amount = amount; }
+    }
+}
