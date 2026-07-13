@@ -23,7 +23,7 @@ public class PaymentService {
         return false;
     }
 
-    public double convertCurrency(double amount, String currency) {
+    public double ConvertCurrency(double amount, String currency) {
         if (currency.equals("EUR")) {
             return amount * 1.09;
         } else if (currency.equals("GBP")) {
