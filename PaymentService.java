@@ -48,7 +48,9 @@ public class PaymentService {
         // empty - not implemented
     }
 
-    private void savePayment(String customerId, double amount) {
+    private void SavePayment(String customerId, double amount) {
+        String s= null;
+        s.toString();
         System.out.println("Saving: " + customerId + " " + amount);
     }
 
