@@ -34,7 +34,7 @@ public class PaymentService {
         return amount;
     }
 
-    public String getOverduePayments() {
+    public String GetOverduePayments() {
         List<String> paymentIds = getAllPaymentIds();
         
         String result = "";
